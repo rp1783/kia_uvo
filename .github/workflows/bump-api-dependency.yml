@@ -1,0 +1,83 @@
+name: Bump API dependency
+
+on:
+  schedule:
+    # An hour after the library's nightly release (00:30 UTC), so the bump
+    # has auto-merged well before the Sunday release (08:00 UTC).
+    - cron: "30 1 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  bump-api-dependency:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          # PAT / App token so the pushed branch and PR trigger the
+          # Validate and Lint PR workflows (events made with github.token
+          # don't trigger other workflows, which would leave auto-merge stuck).
+          token: ${{ secrets.BUMP_TOKEN }}
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.15"
+
+      - name: Determine and apply API bump
+        id: bump
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          python scripts/bump_api_dependency.py custom_components/kia_uvo/manifest.json > bump_result.json
+          cat bump_result.json
+          echo "noop=$(jq -r '.noop' bump_result.json)" >> "$GITHUB_OUTPUT"
+          echo "branch=$(jq -r '.branch' bump_result.json)" >> "$GITHUB_OUTPUT"
+          echo "commit_title=$(jq -r '.commit_title' bump_result.json)" >> "$GITHUB_OUTPUT"
+          echo "commit_body<<EOF" >> "$GITHUB_OUTPUT"
+          jq -r '.commit_body' bump_result.json >> "$GITHUB_OUTPUT"
+          echo "EOF" >> "$GITHUB_OUTPUT"
+          echo "pr_title=$(jq -r '.pr_title' bump_result.json)" >> "$GITHUB_OUTPUT"
+          echo "pr_body<<EOF" >> "$GITHUB_OUTPUT"
+          jq -r '.pr_body' bump_result.json >> "$GITHUB_OUTPUT"
+          echo "EOF" >> "$GITHUB_OUTPUT"
+          jq -r '.commit_body' bump_result.json > commit_body.md
+          jq -r '.pr_body' bump_result.json > pr_body.md
+
+      - name: Commit and push branch
+        if: ${{ steps.bump.outputs.noop == 'false' }}
+        run: |
+          set -euo pipefail
+          git config --local user.email "action@github.com"
+          git config --local user.name "GitHub Action"
+          git checkout -B ${{ steps.bump.outputs.branch }}
+          git add custom_components/kia_uvo/manifest.json
+          if git diff --cached --quiet; then
+            echo "No changes to commit"
+            exit 1
+          fi
+          printf '%s\n\n' "${{ steps.bump.outputs.commit_title }}" > commit_msg.txt
+          cat commit_body.md >> commit_msg.txt
+          git commit -F commit_msg.txt
+          git push --force-with-lease origin ${{ steps.bump.outputs.branch }}
+
+      - name: Create or update PR and enable auto-merge
+        if: ${{ steps.bump.outputs.noop == 'false' }}
+        env:
+          GH_TOKEN: ${{ secrets.BUMP_TOKEN }}
+        run: |
+          set -euo pipefail
+          existing=$(gh pr list --head ${{ steps.bump.outputs.branch }} --state open --json number --jq '.[0].number // empty')
+          if [ -n "$existing" ]; then
+            gh pr edit "$existing" --title "${{ steps.bump.outputs.pr_title }}" --body-file pr_body.md
+          else
+            gh pr create --base master --head ${{ steps.bump.outputs.branch }} --title "${{ steps.bump.outputs.pr_title }}" --body-file pr_body.md
+          fi
+          # Merges once the required checks on master pass.
+          gh pr merge --auto --squash ${{ steps.bump.outputs.branch }}

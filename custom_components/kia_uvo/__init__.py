@@ -1,31 +1,33 @@
+"""The Hyundai / Kia Connect integration."""
+
+import hashlib
 import logging
 
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import (
-    Platform,
-    CONF_USERNAME,
-    CONF_REGION,
-    CONF_PIN,
     CONF_PASSWORD,
+    CONF_PIN,
+    CONF_REGION,
     CONF_SCAN_INTERVAL,
+    CONF_USERNAME,
+    Platform,
 )
 from homeassistant.core import HomeAssistant
-from homeassistant.exceptions import ConfigEntryNotReady, ConfigEntryAuthFailed
+from homeassistant.exceptions import ConfigEntryAuthFailed, ConfigEntryNotReady
+from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.device_registry import DeviceEntry
 
-import hashlib
-
 from .const import (
-    DOMAIN,
-    CONF_BRAND,
-    DEFAULT_PIN,
     BRANDS,
-    REGIONS,
+    CONF_BRAND,
+    CONF_ENABLE_GEOLOCATION_ENTITY,
     CONF_FORCE_REFRESH_INTERVAL,
     CONF_NO_FORCE_REFRESH_HOUR_FINISH,
     CONF_NO_FORCE_REFRESH_HOUR_START,
-    CONF_ENABLE_GEOLOCATION_ENTITY,
     CONF_USE_EMAIL_WITH_GEOCODE_API,
+    DEFAULT_PIN,
+    DOMAIN,
+    REGIONS,
 )
 from .coordinator import HyundaiKiaConnectDataUpdateCoordinator
 from .services import async_setup_services, async_unload_services
@@ -34,15 +36,21 @@ _LOGGER = logging.getLogger(__name__)
 
 PLATFORMS: list[str] = [
     Platform.BINARY_SENSOR,
+    Platform.BUTTON,
+    Platform.COVER,
     Platform.SENSOR,
     Platform.DEVICE_TRACKER,
     Platform.LOCK,
     Platform.NUMBER,
-    # Platform.CLIMATE,
+    Platform.SWITCH,
+    Platform.CLIMATE,
+    Platform.IMAGE,
+    Platform.TIME,
 ]
 
 
-async def async_setup(hass: HomeAssistant, config_entry: ConfigEntry):
+async def async_setup(hass: HomeAssistant, config_entry: ConfigEntry) -> bool:
+    """Set up the integration (config entries only, no YAML)."""
     return True
 
 
@@ -51,20 +59,34 @@ async def async_setup_entry(hass: HomeAssistant, config_entry: ConfigEntry) -> b
     coordinator = HyundaiKiaConnectDataUpdateCoordinator(hass, config_entry)
     try:
         await coordinator.async_config_entry_first_refresh()
-    except ConfigEntryAuthFailed as AuthError:
-        raise ConfigEntryAuthFailed(AuthError) from AuthError
+    except ConfigEntryAuthFailed:
+        raise
     except Exception as ex:
-        raise ConfigEntryNotReady(f"Config Not Ready: {ex}")
+        raise ConfigEntryNotReady(f"Config Not Ready: {ex}") from ex
 
     hass.data.setdefault(DOMAIN, {})
     hass.data[DOMAIN][config_entry.unique_id] = coordinator
     await hass.config_entries.async_forward_entry_setups(config_entry, PLATFORMS)
     async_setup_services(hass)
+
+    # Start push for each vehicle; regions without push skip inside.
+    for vehicle_id in coordinator.vehicle_manager.vehicles:
+        hass.async_create_task(coordinator.async_start_push(vehicle_id))
+
+    # Stop push on HA shutdown to prevent leaked transports.
+    async def _on_ha_stop(event: object) -> None:
+        await coordinator.async_stop_push()
+
+    hass.bus.async_listen_once("homeassistant_stop", _on_ha_stop)
+
     return True
 
 
 async def async_unload_entry(hass: HomeAssistant, config_entry: ConfigEntry) -> bool:
     """Unload a config entry."""
+    coordinator = hass.data[DOMAIN].get(config_entry.unique_id)
+    if coordinator:
+        await coordinator.async_stop_push()
     if unload_ok := await hass.config_entries.async_unload_platforms(
         config_entry, PLATFORMS
     ):
@@ -74,9 +96,10 @@ async def async_unload_entry(hass: HomeAssistant, config_entry: ConfigEntry) -> 
     return unload_ok
 
 
-async def async_migrate_entry(hass, config_entry: ConfigEntry):
+async def async_migrate_entry(hass: HomeAssistant, config_entry: ConfigEntry) -> bool:
+    """Migrate an old config entry to the current version."""
     if config_entry.version == 1:
-        _LOGGER.debug(f"{DOMAIN} - config data- {config_entry}")
+        _LOGGER.debug("%s - config data- %s", DOMAIN, config_entry)
         username = config_entry.data.get(CONF_USERNAME)
         password = config_entry.data.get(CONF_PASSWORD)
         pin = config_entry.data.get(CONF_PIN, DEFAULT_PIN)
@@ -109,10 +132,8 @@ async def async_migrate_entry(hass, config_entry: ConfigEntry):
             CONF_FORCE_REFRESH_INTERVAL: force_refresh_interval,
             CONF_SCAN_INTERVAL: scan_interval,
         }
-        registry = hass.helpers.entity_registry.async_get(hass)
-        entities = hass.helpers.entity_registry.async_entries_for_config_entry(
-            registry, config_entry.entry_id
-        )
+        registry = er.async_get(hass)
+        entities = er.async_entries_for_config_entry(registry, config_entry.entry_id)
         for entity in entities:
             registry.async_remove(entity.entity_id)
 
