@@ -51,9 +51,15 @@ jobs:
 
       - name: Add API changes to the release notes
         if: ${{ steps.info.outputs.version != '' }}
-        env:
-          NOTES: ${{ steps.info.outputs.notes }}
-        run: printf '%s' "$NOTES" | python3 scripts/release_notes.py > "$RUNNER_TEMP/release_notes.md"
+        run: |
+          # Piping the notes through env (as $NOTES) can exceed the OS
+          # execve() argument/environment size limit once history grows,
+          # failing with "Argument list too long". A heredoc embeds the
+          # text straight into the runner's script file instead, which
+          # has no such limit.
+          python3 scripts/release_notes.py > "$RUNNER_TEMP/release_notes.md" <<'KIA_UVO_NOTES_EOF'
+          ${{ steps.info.outputs.notes }}
+          KIA_UVO_NOTES_EOF
 
       - name: Tag beta
         id: beta
